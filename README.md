@@ -80,7 +80,7 @@ Additional capabilities:
   cutting duplicate calls when several agents/plugins ask the same question.
 - **Context / compaction policy** — the stored risk record is re-sent as a compact system block on
   every agent-loop model call and included in compaction so it survives summarization.
-- **Retry policy** — on a provider failure, a short-timeout decision can override OpenCode's retry
+- **Retry policy + model failover** — on provider failures, stop retrying a dead account after a few tries, mark it suspect, and switch the session model; a short-timeout decision can also override OpenCode's retry
   decision; if the decision model is unavailable, OpenCode's built-in decision stands.
 - **Post-task gate** (opt-in) — on `session.idle`, a high-risk session can be checked again and a
   synthetic review request injected. Cooldown and opt-in defaults keep it quiet.
@@ -229,8 +229,170 @@ sets `input.agent`. An explicit `agent` always wins. The decision model is given
 never logs it; the ledger stores only the chosen agent id, session, message, and tool id.
 
 `subagentMaxChoices` caps the agent menu (default 12). Set `subagentDecision: false` to disable this
-hook entirely. The delegated child's model remains whatever OpenCode and `@npv12/opencode-jev-router`
-normally select — this plugin does not choose or override it.
+hook entirely. With `modelRouting: "auto"` and `modelRoutingSubagents: true`, the same hook also fills
+`input.model` from the model-picker recommendation when the caller omitted `model`; an explicit model
+always wins. See [Model routing](#model-routing) below.
+
+### Model routing
+
+The plugin can also choose the **chat model** for the classified job. This is a separate axis from
+agent choice: the agent decides what tools and posture to use, the model decides which weights answer.
+
+Set `modelRouting` to one of:
+
+| Value | Behavior |
+| --- | --- |
+| `advisory` (default) | Adds a `Model recommended by model-picker: …` line to the context block. No switch. |
+| `auto` | Calls `ctx.session.switchModel({ sessionID, model: { providerID, id } })` and records a `model-switch` ledger entry. Effective from the next request. |
+| `off` | Disables archetype classification, subagent model fill, and `decisions.switch_model`. |
+
+Configuration is read from `~/.config/opencode/decisions-model-routing.json`, merged over the built-in
+defaults (and under `ctx.options` if the plugin is ever registered there):
+
+```jsonc
+{
+  "modelRouting": "auto",
+  "modelRoutingAccess": "included",     // included | subscription | unlimited | local
+  "modelRoutingAllow": [],             // when non-empty, route only to these models
+  "modelRoutingDeny": [],              // always exclude these models
+  "modelRoutingMinConfidence": 0.65,
+  "modelRoutingArchetypeQuestion": true,
+  "modelRoutingSubagents": true,
+  "modelRoutingSwitchTool": true,
+  "modelRoutingRefresh": "session",
+  "modelRoutingRefreshMs": 21600000,
+  "modelRoutingQuotaFloor": 0.35,        // free-models-only when any go window has less left
+  "modelRoutingSwitchCooldownMs": 600000, // min time between model switches per session
+  "modelRoutingJevChoice": true,         // decision model picks the final model among eligible candidates
+  "modelRoutingCandidateLimit": 10       // how many hard-filtered candidates jev sees
+}
+```
+
+**Model filters.** `modelRoutingAllow` and `modelRoutingDeny` accept `"provider/model"` or bare
+model IDs. With a non-empty allowlist the router walks the archetype's ranked results and takes the
+first allowed, live, unpaused, in-budget model (`pickKey: "allowlist"`); if none matches it does not
+switch. The deny list applies to every pick. Use them to keep the router on the models you want
+without hiding anything from `/models`.
+
+**Decision-model model choice.** With `modelRoutingJevChoice` on (the default), model selection is
+two-phase: deterministic code first hard-filters the archetype's ranked models (live, not paused,
+allow/deny, quota free-only, 5h budget), then a second decision-model call chooses the final model
+from up to `modelRoutingCandidateLimit` candidates, each described by its archetype score, coverage,
+price, speed, context, caps and strongest benchmarks. The choice is accepted only at confidence
+≥ `modelRoutingMinConfidence` and is re-validated against every hard filter before applying
+(`pickKey: "jev-choice"`, ledger `modelPickSource: "jev"`); otherwise the deterministic pick wins.
+Set `modelRoutingJevChoice: false` to restore the old rank-#1 behaviour.
+
+**Quota guard.** `modelRoutingQuotaFloor` (default `0.35`) is the fraction of each opencode-go
+subscription window (5h rolling, 7d weekly, 30d monthly) that must remain. The router reads
+`experimental.usage.limits` (cached 5 minutes) and, when any window is at or below the floor or
+exhausted, routes to free models only (zero-cost catalogue entries; `console-*` BYOK providers are excluded — their zero pricing is a placeholder and billing happens on the external account). `0` disables the guard.
+
+**Switch cooldown.** `modelRoutingSwitchCooldownMs` (default 10 minutes) is the minimum time between
+model switches in one session. Within the cooldown the router keeps the current model and re-checks
+on the next prompt; the pending archetype change is not lost. `0` disables it.
+
+**How it resolves.** The prompt hook adds one `archetype` choice question to its existing decision
+call (same round trip). The 14 archetypes match the model-picker catalogue: `deep-analysis`,
+`code-review`, `agentic-execution`, `long-context-review`, `docs-knowledge-work`, `multimodal`,
+`fast-scouting`, `reliable-execution`, `sre-devops`, `security-audit`, `scientific-research`,
+`hallucination-resistant-qa`, `cost-efficient-coding`, `professional-knowledge-work`. If the answer is
+missing, the plugin maps `task_type` (`review` → `code-review`, `feature` → `agentic-execution`, …),
+treats image attachments as `multimodal`, and recognizes `security` / `sre` / `devops` / `infra` agent
+ids.
+
+The ranking source is `~/Projects/model-picker/data/recommendations.json`; the 5-hour budgets come from
+`data/opencode-go-plan.json`. There is no hardcoded model list and no second decision engine — the
+decision model classifies the job and (by default) picks the final model among the hard-filtered
+candidates, model-picker ranks the callable models, and this plugin applies the winner.
+
+**Guards.** A candidate must be in the live `ctx.model.list()` catalogue. Paused models are rejected by
+both full id and base id. A subscription model is skipped once its recorded usage reaches 80% of its
+`requests_per_5h` limit, falling through to the next pick. The default `modelRoutingAccess: "included"`
+order is `best` → `best_unlimited` → `best_local`; `subscription`, `unlimited`, and `local` have their
+own orders. A session keeps its current archetype unless the classification changes with confidence
+≥ `modelRoutingMinConfidence` or it is the first prompt.
+
+**Freshness.** On setup, `refreshIfStale` checks `recommendations.json`; if it is older than
+`modelRoutingRefreshMs` (6h), it spawns `~/Projects/model-picker/refresh.sh catalogue` detached and
+lock-guarded. The scheduled weekly full refresh lives outside the plugin. A missing or stale file is
+fail-open: no switch, one audit entry, and the prompt continues.
+
+**On demand.** `tools.decisions.switch_model({ archetype, reason })` resolves the archetype and switches
+the session; `{ model: "provider/model-id", reason }` switches to an explicit model after validating it
+against the live catalogue. Both take effect from the next request.
+
+### Agent routing (per-prompt and mid-task)
+
+The plugin classifies the agent at prompt admission: when the decision model picks an agent (or the
+risk fallback chooses one), `ctx.session.switchAgent` is called so the next request runs under that
+agent. This is **unconditional** at admission — there is no `agentRouting` toggle for the per-prompt
+path; only an explicit `@agent` mention in the prompt overrides it.
+
+On top of that, `agentRoutingMidTask: true` enables **periodic re-classification during a prompt's
+execution**. An `execute.before` hook tracks tool-call counters per session and asks the decision model
+which agent should handle the next step when either:
+
+- a trigger tool is about to run (`shell`, `write`, `edit`, `subagent` by default), or
+- N tool calls have accumulated (`agentRoutingMidTaskEvery`, default 5).
+
+The decision model is given the current task type, current session agent, a summary of the tool
+input, and role/phase guidance: read-only specialists (researcher, code-reviewer, security-auditor,
+qa-verifier, documentation-reviewer) for research/review/verification, `build` for writes and shell
+mutations, `plan` for design decisions; it is told never to keep an agent just to avoid a switch.
+It answers an `agent` choice question. If the answer names a different live agent with
+confidence ≥ `agentRoutingMidTaskMinConfidence` (default 0.65), the plugin calls `switchAgent` and
+records a `agent-switch` audit=mid-task ledger entry. Low-confidence answers are recorded as an audit
+but do not switch. The session keeps its current agent otherwise.
+
+```jsonc
+{
+  "agentRoutingMidTask": true,
+  "agentRoutingMidTaskEvery": 5,
+  "agentRoutingMidTaskTriggerTools": ["shell", "write", "edit", "subagent"],
+  "agentRoutingMidTaskMinConfidence": 0.65
+}
+```
+
+The hook skips the plugin's own tools (`decisions.decide`, `decisions.switch_agent`, `switch_model`,
+`handoff`, `return_to_owner`) so there is no recursion; their calls still count toward the period.
+The hook is fail-open — any error is routed through `onFailure` and the tool call proceeds.
+
+### Routing transparency and feedback
+
+**Per-session instructions entry.** On the first prompt of each session (when `modelRouting !== "off"`),
+the plugin writes an instructions entry `opencode-decisions-routing-info` explaining the routing system,
+override mechanisms, and feedback loop. It names all seven agents with their roles, states that switching is
+autonomous (no permission needed), and marks the five specialists as read-only with a switch back to `build`
+for edits. This is tracked via `ctx.storage` key `routing-info-v2-written/<sessionID>` to avoid duplicate
+writes; the v2 key repaints sessions first seen under the older v1 key. The entry is visible to every agent in
+the session context.
+
+**Global documentation.** The routing system is also documented in `~/.config/opencode/AGENTS.md` rule 12
+(AUTOMATED ROUTING AWARENESS), so every agent session is aware of the routing and can cooperate with it.
+
+**Feedback loop.** An `execute.after` hook records session outcomes in the ledger. After each tool call,
+the hook checks if the session has an outcome (succeeded/failed) via `ctx.session.get`. If yes and the
+session hasn't been recorded yet (tracked via `ctx.storage` key `routing-outcome-recorded/<sessionID>`):
+
+- Records a `routing-outcome` ledger entry with: outcome, modelSwitches count, agentSwitches count,
+  finalModel, finalAgent, timestamp.
+- If outcome === "failed" AND (modelSwitches > 0 OR agentSwitches > 0): records an `audit: routing-failure`
+  entry for later analysis.
+
+This enables post-hoc analysis of routing quality. Query the ledger:
+```
+decisions/ledger?kind=routing-outcome
+decisions/ledger?kind=audit&audit=routing-failure
+```
+
+The feedback loop does NOT automatically adjust model-picker weights or archetype benchmark weights.
+The user reviews failures periodically and adjusts manually if needed.
+
+**Improved archetype classification.** The archetype question instruction now lists all 14 archetypes
+with their descriptions (from `recommendations.json`), so the decision model has better context when
+classifying. The archetype classification and pick key are recorded in the ledger (`model-switch` entries)
+but NOT shown in the context block (to reduce noise). The agent sees only the final model, not the archetype.
 
 ### Delegation contracts and handoff
 
@@ -260,6 +422,30 @@ agent-loop model call and into compaction prompts, so the policy survives long s
 `retryPolicy` asks the decision model (bounded by `retryDecisionMs`) whether a provider failure is
 worth retrying; it only overrides OpenCode's decision when confidence crosses `retryConfidence`,
 and otherwise leaves the built-in decision untouched.
+
+**Model failover** (`modelFailover`, on by default) runs before that question. Provider-classified
+failures — `ECONNREFUSED`, timeouts, `fetch failed`, queue limits, HTTP 408/425/429/5xx, and dead
+401/403/404 account/model errors — are not retried on the same account past
+`modelFailoverMaxAttempts` (default 2 tries): the retry is vetoed, the `provider/model` pair is
+marked suspect for `modelFailoverSuspectTtlMs` (default 15 min, storage key
+`model-failover/suspects`), and the session is switched to the next candidate — the same model ID
+on another live provider first (`modelFailoverPreferSameModelOtherProvider`), then the archetype's
+ranked list excluding failed/suspect models, respecting allow/deny, paused, budget and the
+quota-guard free-only rule, and bypassing the switch cooldown. The switch applies from the next
+request (the retry hook cannot change the in-flight attempt's model), an
+`opencode-decisions-failover` instructions entry explains it, and an `audit: model-failover`
+ledger entry records from/to/reason. Context-overflow and cancellation failures are excluded —
+compaction handles those. Verified live 2026-12-10: a session on dead
+`lmstudio/openai/gpt-oss-20b` failed over at attempt 2 to
+`console-nvidia/nvidia/nemotron-3-ultra-550b-a55b` instead of retrying to attempt 10.
+Failover also fires earlier when the decision model vetoes a retry or OpenCode proposes no retry
+on a provider failure. After switching, a synthetic continue (episode-capped by
+`modelFailoverAutoResumeMax` per `modelFailoverAutoResumeWindowMs`) makes the new model resume the
+task unattended. A second trigger subscribes to `session.execution.failed` for pre-flight failures
+(e.g. `provider.no-route`) that never reach the retry hook; the two triggers are deduped per failed
+model. Verified live 2026-12-10: dead `lmstudio/openai/gpt-oss-20b` and
+`google/antigravity-gemini-4-hydrogen-high` (both `provider.no-route`) fail over with an unattended
+synthetic-continue reply, and two different dead models 6s apart both fail over.
 
 `postTaskGate` is **off by default**. When enabled, it subscribes to `session.idle`; for a session
 whose stored risk is ≥ `highRisk`, it asks whether human review is needed and, if so, injects a
@@ -338,9 +524,9 @@ MCP servers; wiring this RPC into one or many MCPs is the router's job.
 
 ### Limits / caveats
 
-- This plugin does **not** change the main chat model — decision models are not chat models.
-- The separate router plugin handles reasoning effort and subagent model choice; it also never
-  changes the main session model.
+- Decision models are not chat models; `modelRouting: "off"` or `"advisory"` keeps them out of model choice entirely.
+- With `modelRouting: "auto"` the plugin **does** change the main session model and can fill a subagent's `model`. The switch takes effect from the next request, not inside the current model call. Set `"off"` to restore purely advisory behavior.
+- Model routing depends on `~/Projects/model-picker` being present and current; missing or stale recommendations fail open with an audit entry.
 - The prompt hook sees the prompt before skills resolve; explicit `@agent` mentions are preserved.
 - Decision calls happen in addition to the router's calls. The free endpoint reports cost 0.
 - The free decision model is limited-time. See [`research/`](research/) before relying on it.

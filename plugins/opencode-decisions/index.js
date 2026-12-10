@@ -6,6 +6,9 @@ import { Plugin } from "@opencode/plugin";
 import { makeCache } from "./lib/cache.js";
 import { answer, decide } from "./lib/decide.js";
 import { makeLedger } from "./lib/ledger.js";
+import { ARCHETYPE_IDS, selectArchetype, splitModelId } from "./lib/model-routing.js";
+import { makeModelRouter } from "./lib/model-router.js";
+import { applyDecision as applyMidTaskDecision, shouldReclassify } from "./lib/agent-midtask.js";
 import { DEFAULT_MODEL, ENSEMBLE_MODELS, FALLBACK_MODEL } from "./lib/models.js";
 import { loadRisk, saveRisk } from "./lib/risk.js";
 import { chooseSubagentAgent } from "./lib/subagent.js";
@@ -20,6 +23,9 @@ import {
 } from "./lib/workflow.js";
 import { Decisions } from "./rpc.js";
 
+// Model-routing options can be overridden without registering the plugin in
+// opencode.json: ~/.config/opencode/decisions-model-routing.json is merged
+// between these defaults and ctx.options.
 const DEFAULT_OPTIONS = {
   enabled: true,
   modelID: DEFAULT_MODEL.id,
@@ -64,6 +70,26 @@ const DEFAULT_OPTIONS = {
   postTaskGateMs: 60000,
   retryDecisionMs: 1200,
   retryConfidence: 0.6,
+  // Provider-failure failover: on provider-classified failures (ECONNREFUSED,
+  // timeout, 429/5xx, queue limits), stop retrying the same account after
+  // `modelFailoverMaxAttempts` tries, mark provider/model suspect for the
+  // TTL, and switch the session to the next candidate model. 0/false opt-out
+  // via config: set modelFailoverMaxAttempts to a large number to effectively
+  // keep the old retry-only behavior.
+  modelFailover: true,
+  modelFailoverMaxAttempts: 2,
+  modelFailoverSuspectTtlMs: 15 * 60 * 1000,
+  modelFailoverPreferSameModelOtherProvider: true,
+  // Auto-resume: after a failover switch, send a synthetic "continue" into
+  // the session so the new model resumes the task without the user having
+  // to re-prompt (switchModel alone only applies from the next request,
+  // and the failed turn otherwise just dies). Episode-capped at
+  // modelFailoverAutoResumeMax resumes per window per session so a
+  // flapping provider cannot loop synthetic turns forever. Set
+  // modelFailoverAutoResume: false to switch models without resuming.
+  modelFailoverAutoResume: true,
+  modelFailoverAutoResumeMax: 3,
+  modelFailoverAutoResumeWindowMs: 10 * 60 * 1000,
   failureMode: "open",
   subagentDecision: true,
   subagentMaxChoices: 12,
@@ -93,6 +119,70 @@ const DEFAULT_OPTIONS = {
   delegationPolicy: true,
   delegationHighRisk: 0.9,
   delegationLowRisk: 0.2,
+  // Model routing. `advisory` recommends from model-picker's payload; `auto`
+  // also switches the session model (effective from the next request).
+  modelRouting: "advisory",
+  modelRoutingAccess: "included",
+  // Optional model filters for routing. `modelRoutingAllow` (when non-empty)
+  // restricts the router to those models; `modelRoutingDeny` always excludes.
+  // Entries match "provider/model" or the bare model ID.
+  modelRoutingAllow: [],
+  modelRoutingDeny: [],
+  modelRoutingMinConfidence: 0.65,
+  modelRoutingArchetypeQuestion: true,
+  modelRoutingSubagents: true,
+  modelRoutingSwitchTool: true,
+  modelRoutingRefresh: "session",
+  modelRoutingRefreshMs: 6 * 60 * 60 * 1000,
+  modelRoutingMaxBudgetFraction: 0.8,
+  // Subscription quota floor: fraction of each opencode-go window (5h/7d/30d)
+  // that must remain. When any window is at or below it (or exhausted),
+  // routing falls back to free models only. 0 disables the guard.
+  modelRoutingQuotaFloor: 0.35,
+  // Minimum time between model switches within a session. 0 disables it.
+  modelRoutingSwitchCooldownMs: 10 * 60 * 1000,
+  // Decision-model model choice: after jev picks the archetype, a second
+  // decide() call lets jev choose the final model among the hard-filtered
+  // eligible candidates (live, not paused, allow/deny/quota/budget passing).
+  // Low confidence or an unusable choice falls back to deterministic picks.
+  modelRoutingJevChoice: true,
+  modelRoutingCandidateLimit: 10,
+  modelRoutingBudgetKey: "model-routing/budget",
+  // Loop guard: detect repeated tool calls with no progress (same outcome and
+  // output). Retries after failure and repeats broken by an edit are allowed.
+  loopGuard: true,
+  loopGuardWindow: 12,
+  loopGuardThreshold: 3,
+  loopGuardMaxRetries: 3,
+  loopGuardSimilarity: 0.8,
+  modelRoutingRecommendations: path.join(
+    os.homedir(),
+    "Projects",
+    "model-picker",
+    "data",
+    "recommendations.json",
+  ),
+  modelRoutingPlan: path.join(
+    os.homedir(),
+    "Projects",
+    "model-picker",
+    "data",
+    "opencode-go-plan.json",
+  ),
+  modelRoutingRefreshScript: path.join(
+    os.homedir(),
+    "Projects",
+    "model-picker",
+    "refresh.sh",
+  ),
+  // Mid-task agent re-classification. When on, the plugin periodically
+  // re-asks the decision model which agent is best for the next step,
+  // and switches the session agent if confidence is high enough. The
+  // per-prompt agent switch at admission is independent of this flag.
+  agentRoutingMidTask: false,
+  agentRoutingMidTaskEvery: 5,
+  agentRoutingMidTaskTriggerTools: ["shell", "write", "edit", "subagent"],
+  agentRoutingMidTaskMinConfidence: 0.65,
 };
 
 const TASK_TYPES = ["fix", "feature", "refactor", "review", "docs", "research", "other"];
@@ -151,6 +241,21 @@ function label(list, id) {
 }
 
 const RPC_TOKENS_FILE = path.join(os.homedir(), ".config", "opencode", "decisions-rpc-tokens.json");
+const MODEL_ROUTING_CONFIG_FILE = path.join(
+  os.homedir(),
+  ".config",
+  "opencode",
+  "decisions-model-routing.json",
+);
+
+function loadModelRoutingConfig() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(MODEL_ROUTING_CONFIG_FILE, "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
 function loadRpcTokens() {
   try {
@@ -275,7 +380,11 @@ async function ensemble(ctx, opt, input, questions, ledger, cache, sessionID) {
 export default Plugin.define({
   id: "opencode-decisions",
   async setup(ctx) {
-    const opt = { ...DEFAULT_OPTIONS, ...(ctx.options || {}) };
+    const opt = {
+      ...DEFAULT_OPTIONS,
+      ...loadModelRoutingConfig(),
+      ...(ctx.options || {}),
+    };
     if (opt.enabled === false) return;
 
     const routing = resolveAllowlists(opt);
@@ -295,6 +404,26 @@ export default Plugin.define({
       }
       return "";
     };
+
+    const modelRouter = makeModelRouter(ctx, opt, { ledger, onFailure });
+    modelRouter.refreshIfStale();
+
+    // Keep the decision-model list current. The configured primary wins when
+    // it is still live; otherwise fall back to the first live decision model.
+    try {
+      const listed = await ctx.model.list({ types: ["decision"] });
+      const live = (listed?.data || []).map((model) => model.id).filter(Boolean);
+      if (live.length) {
+        if (!live.includes(opt.modelID)) opt.modelID = live[0];
+        const configured = Array.isArray(opt.ensembleModels) ? opt.ensembleModels : [];
+        opt.ensembleModels = [
+          ...configured.filter((id) => live.includes(id)),
+          ...live.filter((id) => !configured.includes(id)),
+        ].slice(0, 3);
+      }
+    } catch {
+      // Catalog unavailable: keep the configured defaults.
+    }
 
     if (opt.rpc !== false) {
       const rpcTokens = loadRpcTokens();
@@ -498,8 +627,22 @@ export default Plugin.define({
         description: skill.description || `Skill: ${skill.name || skill.id}`,
       })),
     ];
+    const archetypeChoices =
+      opt.modelRouting !== "off" && opt.modelRoutingArchetypeQuestion
+        ? modelRouter.archetypeChoices()
+        : [];
 
     await ctx.session.hook("prompt", async (event) => {
+      // One-time routing info per session
+      if (opt.modelRouting !== "off") {
+        try {
+          const { writeRoutingInfo } = await import("./lib/routing-info.js");
+          await writeRoutingInfo({ ctx, sessionID: event.sessionID });
+        } catch {
+          // non-fatal: routing info is informational only
+        }
+      }
+
       const prompt = event.prompt || {};
       const described = [
         typeof prompt.text === "string" ? prompt.text.slice(0, 4000) : "",
@@ -534,7 +677,7 @@ export default Plugin.define({
           type: "choice",
           name: "agent",
           instructions:
-            "Which agent is best suited to carry out this request? Choose 'plan' when the request needs design decisions, a multi-step approach, or high-risk/irreversible changes that should be planned before editing. Choose 'build' for straightforward implementation, fixes, and small edits.",
+            "Which agent is best suited to carry out this request? Choose 'plan' when the request needs design decisions, a multi-step approach, or high-risk/irreversible changes that should be planned before editing. Choose 'build' for straightforward implementation, fixes, small edits and shell mutations. Choose a specialist when the request is purely research, code review, security audit, acceptance verification or documentation checking: researcher, code-reviewer, security-auditor, qa-verifier and documentation-reviewer are READ-ONLY and cannot write files. Pick the specialist for the read-only phase; the router will switch to build autonomously when edits are needed.",
           choices: agentChoices,
         },
         {
@@ -543,6 +686,21 @@ export default Plugin.define({
           instructions: "Which available skill, if any, fits this request?",
           choices: skillChoices,
         },
+        ...(archetypeChoices.length
+          ? [
+              {
+                type: "choice",
+                name: "archetype",
+                instructions: [
+                  "Which job archetype best describes this prompt? This selects the model.",
+                  "Archetypes:",
+                  ...archetypeChoices.map((c) => `  - ${c.value}: ${c.description}`),
+                  "Pick the closest match. If unsure, choose 'reliable-execution'.",
+                ].join("\n"),
+                choices: archetypeChoices,
+              },
+            ]
+          : []),
       ];
       if (opt.clarify) {
         questions.push({
@@ -575,6 +733,7 @@ export default Plugin.define({
         const riskAnswer = first(answers, "risk");
         const agentAnswer = first(answers, "agent");
         const skillAnswer = first(answers, "skill");
+        const archetypeAnswer = first(answers, "archetype");
         const ambiguousAnswer = first(answers, "ambiguous");
 
         const task = TASK_TYPES.includes(taskAnswer?.choice) ? taskAnswer.choice : "other";
@@ -677,6 +836,112 @@ export default Plugin.define({
           }
         }
 
+        let routed;
+        let routingNotice = "";
+        let quotaNotice = "";
+        if (opt.modelRouting !== "off" && event.sessionID) {
+          try {
+            const hasImages =
+              Array.isArray(prompt.files) &&
+              prompt.files.some(
+                (file) =>
+                  /^image\//i.test(file?.mime || file?.type || "") ||
+                  /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(file?.name || ""),
+              );
+            // Phase 2 of model choice: deterministic code hard-filters the
+            // candidates (live/paused/allow-deny/quota/budget); jev then
+            // picks the final model. resolveModel() in apply() re-validates
+            // every filter, so a jev choice can never bypass them.
+            let preferredModel;
+            let preferredConfidence;
+            if (opt.modelRoutingJevChoice !== false) {
+              try {
+                const effectiveArchetype = selectArchetype({
+                  archetype: archetypeAnswer?.choice,
+                  task,
+                  agent: chosenAgent,
+                  hasImages,
+                });
+                const bundle = await modelRouter.candidates(effectiveArchetype);
+                const cands = bundle?.candidates || [];
+                if (cands.length > 1) {
+                  const choiceResult = await decide(ctx, {
+                    model: { providerID: "opencode", id: opt.modelID },
+                    input: [
+                      {
+                        type: "text",
+                        text: `${described}\n\nJob archetype: ${effectiveArchetype}${bundle.freeOnly ? " (quota guard: free models only)" : ""}`,
+                      },
+                    ],
+                    questions: [
+                      {
+                        type: "choice",
+                        name: "model",
+                        instructions:
+                          "Which model is best for this job? Consider archetype score, cross-source ELO, coverage, price, speed, context window, subscription caps and request budgets. Prefer a model that is strong for the archetype without wasting an expensive cap on a simple job.",
+                        choices: cands.map((c) => ({
+                          value: c.modelID,
+                          description: `${c.modelID} — ${c.description}`,
+                        })),
+                      },
+                    ],
+                    timeoutMs: opt.timeoutMs,
+                    ledger,
+                    cache,
+                    meta: { kind: "model-choice", sessionID: event.sessionID },
+                  });
+                  const modelAnswer = first(choiceResult.answers, "model");
+                  const conf = modelAnswer?.confidence;
+                  if (
+                    typeof modelAnswer?.choice === "string" &&
+                    typeof conf === "number" &&
+                    conf >= opt.modelRoutingMinConfidence
+                  ) {
+                    preferredModel = modelAnswer.choice;
+                    preferredConfidence = conf;
+                  }
+                }
+              } catch (error) {
+                onFailure("decision-model model choice", error);
+                // Fall through: apply() resolves deterministically.
+              }
+            }
+            routed = await modelRouter.apply({
+              sessionID: event.sessionID,
+              archetype: archetypeAnswer?.choice,
+              confidence: archetypeAnswer?.confidence,
+              task,
+              agent: chosenAgent,
+              hasImages,
+              preferredModel,
+              preferredConfidence,
+              source: "prompt",
+            });
+            if (routed) {
+              const pickNote = routed.pickKey === "jev-choice" ? " — picked by decision model" : "";
+              if (opt.modelRouting === "auto") {
+                routingNotice = routed.switched
+                  ? `Model selected by model-picker: ${routed.modelID}; effective from the next request.${pickNote}`
+                  : `Model kept by model-picker: ${routed.modelID}.${pickNote}`;
+              } else {
+                routingNotice = `Model recommended by model-picker: ${routed.modelID}. Set modelRouting=auto to apply it.${pickNote}`;
+              }
+              if (Number(opt.modelRoutingQuotaFloor) > 0) {
+                if (routed.freeOnly) {
+                  quotaNotice = `Quota guard: free models only (${routed.quotaExceeded.join(", ")} at or below the ${Math.round(opt.modelRoutingQuotaFloor * 100)}% floor; remaining ${routed.quotaRemaining}).`;
+                } else if (routed.quotaAvailable === false) {
+                  quotaNotice = "Quota guard: subscription usage limits unavailable; routing unrestricted.";
+                } else if (routed.quotaRemaining) {
+                  quotaNotice = `Quota guard: within limits (${routed.quotaRemaining} left).`;
+                }
+              }
+            }
+          } catch (error) {
+            const notice = onFailure("model routing", error);
+            if (notice) routingNotice = notice;
+          }
+        }
+
         const lines = [
           `<opencode-decisions task="${task}" risk="${probability.toFixed(2)}" verification="${verification}">`,
           `Task guidance: ${TASK_GUIDANCE[task]}`,
@@ -700,10 +965,28 @@ export default Plugin.define({
           }
         }
 
+        if (routingNotice) lines.push(routingNotice);
+        if (quotaNotice) lines.push(quotaNotice);
+
         if (opt.clarify && typeof ambiguousAnswer?.probability === "number" && ambiguousAnswer.probability >= opt.clarifyThreshold) {
-          const text = typeof prompt.text === "string" ? prompt.text : "";
-          prompt.text = `${text}\n\n[Decision clarification] State the assumptions you are making and ask the user to confirm the key ambiguity before proceeding.`;
-          lines.push(`Clarification requested by decision model (${ambiguousAnswer.probability.toFixed(2)})`);
+          // Once per session: resending a message must not stack the instruction.
+          const clarifyKey = `clarify-prompted/${event.sessionID}`;
+          let alreadyPrompted = false;
+          try {
+            alreadyPrompted = Boolean(await ctx.storage.get(clarifyKey));
+          } catch {
+            alreadyPrompted = false;
+          }
+          if (!alreadyPrompted) {
+            const text = typeof prompt.text === "string" ? prompt.text : "";
+            prompt.text = `${text}\n\n[Decision clarification] State the assumptions you are making and ask the user to confirm the key ambiguity before proceeding.`;
+            lines.push(`Clarification requested by decision model (${ambiguousAnswer.probability.toFixed(2)})`);
+            try {
+              await ctx.storage.set(clarifyKey, true);
+            } catch {
+              // Storage failure only means the instruction may repeat; never block the prompt.
+            }
+          }
         }
 
         if (ensembleResult) {
@@ -723,6 +1006,7 @@ export default Plugin.define({
         });
         console.log(
           `[opencode-decisions] task=${task} risk=${probability.toFixed(2)} verification=${verification}` +
+            (routed ? ` model=${routed.modelID}${routed.switched ? " switched" : ""}` : "") +
             (ensembleResult ? ` ensemble=${ensembleResult.disagree ? "disagree" : "agree"}` : ""),
         );
       } catch (error) {
@@ -797,9 +1081,250 @@ export default Plugin.define({
       });
     }
 
+    // Shared failover used by BOTH triggers: the retry hook (request-level
+    // failures, vetoes the pending retry) and the session.execution.failed
+    // event subscription (pre-flight no-route failures the retry hook never
+    // sees). Marks provider/model suspect, switches the session model,
+    // sends a synthetic continue (episode-capped) so the new model resumes
+    // unattended, and audits. A per-session timestamp dedupes the triggers.
+    const failoverAndResume = async ({ sessionID, failedModelID, verdict, attempt = 1, trigger = "retry", vetoRetry = null }) => {
+      const { markSuspect: markSuspectShared, activeSuspects: activeSuspectsShared, planResume: planResumeShared } =
+        await import("./lib/failover.js");
+      try {
+        await ctx.storage.set(`model-failover/last/${sessionID}`, { failedModelID, at: Date.now() });
+      } catch {}
+      const suspectKey = "model-failover/suspects";
+      let suspects = {};
+      try {
+        suspects = (await ctx.storage.get(suspectKey)) || {};
+      } catch {
+        suspects = {};
+      }
+      suspects = markSuspectShared(
+        suspects,
+        failedModelID,
+        Date.now(),
+        Number(opt.modelFailoverSuspectTtlMs) || 15 * 60 * 1000,
+      );
+      try {
+        await ctx.storage.set(suspectKey, suspects);
+      } catch {}
+      const candidate = await modelRouter.failover({
+        sessionID,
+        failedModelID,
+        exclude: activeSuspectsShared(suspects),
+      });
+      if (typeof vetoRetry === "function") {
+        try {
+          vetoRetry();
+        } catch {}
+      }
+      if (candidate && candidate.modelID !== failedModelID) {
+        await ctx.session.switchModel({
+          sessionID,
+          model: { providerID: candidate.providerID, id: candidate.id },
+        });
+        await modelRouter.note(candidate.modelID);
+        // Auto-resume: switchModel is durable from the next request, but
+        // the failed turn is already dead. Send a synthetic continue so
+        // the new model resumes the task immediately instead of waiting
+        // for the user to notice and re-prompt. Episode-capped per
+        // session (planResume) against loops.
+        let resumed = false;
+        if (opt.modelFailoverAutoResume !== false) {
+          try {
+            const resumeKey = `model-failover/resumes/${sessionID}`;
+            let resumeState = null;
+            try {
+              resumeState = await ctx.storage.get(resumeKey);
+            } catch {}
+            const plan = planResumeShared(resumeState, Date.now(), {
+              max: opt.modelFailoverAutoResumeMax,
+              windowMs: opt.modelFailoverAutoResumeWindowMs,
+            });
+            try {
+              await ctx.storage.set(resumeKey, plan.next);
+            } catch {}
+            if (plan.allowed && typeof ctx.session.synthetic === "function") {
+              const resumeText = `The previous model (${failedModelID}) failed with a provider error (${verdict.reason}). You have been switched to ${candidate.modelID}. Continue the user's task from where it left off. Do not repeat work already completed, and do not mention this failover unless it is relevant.`;
+              try {
+                await ctx.session.synthetic({ sessionID, text: resumeText });
+                resumed = true;
+              } catch {
+                // Session may still be draining the failed attempt;
+                // retry once shortly. Synthetic inbox messages queue
+                // safely, so a single deferred retry is enough.
+                setTimeout(() => {
+                  ctx.session.synthetic({ sessionID, text: resumeText }).catch(() => {});
+                }, 2000);
+                resumed = true;
+              }
+            } else if (!plan.allowed) {
+              await ledger
+                .record({
+                  kind: "audit",
+                  audit: "model-failover-resume-capped",
+                  sessionID,
+                  from: failedModelID,
+                  to: candidate.modelID,
+                  trigger,
+                })
+                .catch(() => {});
+            }
+          } catch (error) {
+            onFailure("model failover auto-resume", error);
+          }
+        }
+        // Per-window failover-switch cap: prevent endless switch loops
+        // across different models in the same session. Tracks how many times
+        // the session model has been switched due to failover within
+        // `modelFailoverAutoResumeWindowMs`.
+        try {
+          const switchKey = `model-failover/switches/${sessionID}`;
+          let switchCount = Number(await ctx.storage.get(switchKey)) || 0;
+          const maxPerWindow = Number(opt.modelFailoverMaxPerWindow);
+          if (Number.isFinite(maxPerWindow) && maxPerWindow > 0) {
+            if (switchCount >= maxPerWindow) {
+              await ledger
+                .record({
+                  kind: "audit",
+                  audit: "model-failover-perwindow-cap",
+                  sessionID,
+                  from: failedModelID,
+                  to: candidate?.modelID,
+                  trigger,
+                  switchCount,
+                  maxPerWindow,
+                  message: `failover-switch cap reached (${maxPerWindow} per ${opt.modelFailoverAutoResumeWindowMs}ms)`,
+                })
+                .catch(() => {});
+            } else {
+              await ctx.storage.set(switchKey, switchCount + 1);
+            }
+          }
+        } catch {}
+        try {
+          await ctx.session.instructions.entry.put({
+            sessionID,
+            key: "opencode-decisions-failover",
+            value: `Model failover: ${failedModelID} failed (${verdict.reason}, attempt ${attempt}). Switched to ${candidate.modelID} for the next request. The failed provider/model is marked suspect temporarily and will be avoided by the router.${resumed ? " A synthetic continue was sent so the new model resumes the task automatically." : ""}`,
+          });
+        } catch {}
+        await ledger
+          .record({
+            kind: "audit",
+            audit: "model-failover",
+            sessionID,
+            from: failedModelID,
+            to: candidate.modelID,
+            attempt,
+            reason: verdict.reason,
+            pick: candidate.pickKey,
+            archetype: candidate.archetype,
+            switched: true,
+            resumed,
+            trigger,
+          })
+          .catch(() => {});
+      } else {
+        await ledger
+          .record({
+            kind: "audit",
+            audit: "model-failover-no-candidate",
+            sessionID,
+            from: failedModelID,
+            attempt,
+            reason: verdict.reason,
+            trigger,
+          })
+          .catch(() => {});
+      }
+      return candidate;
+    };
+
+    // Current session model as a full "provider/model" ID, or null. Used by
+    // the execution.failed handler to resolve which model actually failed
+    // (the event carries no model) and to skip models already switched away.
+    const sessionGetModelID = async (sessionID) => {
+      try {
+        const resp = await ctx.session.get({ sessionID });
+        const model = resp?.data?.model ?? resp?.model ?? null;
+        if (!model) return null;
+        if (typeof model === "string") return model;
+        if (model.providerID && model.id) return `${model.providerID}/${model.id}`;
+        return null;
+      } catch {
+        return null;
+      }
+    };
+
     if (opt.retryPolicy) {
       await ctx.session.hook("retry", async (event) => {
         const current = event.decision;
+        // Hoisted so the jev retry-veto path below can still fail over: a
+        // veto at attempt 1 would otherwise kill the turn before the
+        // attempt-ceiling failover (attempt >= maxAttempts) ever triggers.
+        let doFailover = null;
+        let failoverVerdict = null;
+        let failoverModelID = null;
+        let failoverAttempt = Number(event.attempt) || 1;
+        // Provider-failure failover runs BEFORE the retry question: retrying
+        // a dead endpoint/account just loops (attempt 10 ECONNREFUSED). On a
+        // provider-classified failure at/after the attempt ceiling we veto
+        // the retry, mark provider/model suspect, and switch the session to
+        // the next candidate (effective next request). The current request
+        // still ends as a failure; the notice tells the user/agent why.
+        if (opt.modelFailover !== false && opt.modelRouting !== "off") {
+          try {
+            const { classifyProviderFailure } = await import("./lib/failover.js");
+            const verdict = classifyProviderFailure(event.error);
+            const failedModelID =
+              event.model?.providerID && event.model?.id
+                ? `${event.model.providerID}/${event.model.id}`
+                : null;
+            const attempt = Number(event.attempt) || 1;
+            const maxAttempts =
+              Number(opt.modelFailoverMaxAttempts) >= 1
+                ? Number(opt.modelFailoverMaxAttempts)
+                : 2;
+            if (!verdict.providerFailure && verdict.reason === "unclassified" && attempt === 1) {
+              // Failures the classifier does not recognise must be visible,
+              // not silent: audit once per turn so patterns can be added.
+              await ledger
+                .record({
+                  kind: "audit",
+                  audit: "unclassified-failure",
+                  sessionID: event.sessionID,
+                  model: failedModelID,
+                  errorType: event.error?.type ?? null,
+                  status: event.error?.status ?? null,
+                  message: String(event.error?.message || "").slice(0, 300),
+                  attempt,
+                })
+                .catch(() => {});
+            }
+            failoverVerdict = verdict;
+            failoverModelID = failedModelID;
+            failoverAttempt = attempt;
+            doFailover = async () =>
+              failoverAndResume({
+                sessionID: event.sessionID,
+                failedModelID,
+                verdict,
+                attempt,
+                trigger: "retry",
+                vetoRetry: () => {
+                  event.decision = { retry: false };
+                },
+              });
+            if (verdict.providerFailure && failedModelID && attempt >= maxAttempts) {
+              await doFailover();
+              return;
+            }
+          } catch (error) {
+            onFailure("model failover", error);
+          }
+        }
         try {
           const status = event.error?.status ?? "n/a";
           const type = event.error?.type ?? "n/a";
@@ -832,6 +1357,28 @@ export default Plugin.define({
             event.decision = { retry: true, delay };
           } else if (probability <= 1 - opt.retryConfidence) {
             event.decision = { retry: false };
+            // A jev veto on a provider failure must fail over, not kill the
+            // turn: switch models and auto-resume via synthetic continue.
+            if (typeof doFailover === "function" && failoverVerdict?.providerFailure && failoverModelID) {
+              try {
+                await doFailover();
+              } catch (error) {
+                onFailure("model failover (jev veto)", error);
+              }
+            }
+          } else if (
+            failoverVerdict?.providerFailure &&
+            failoverModelID &&
+            current?.retry === false &&
+            typeof doFailover === "function"
+          ) {
+            // jev undecided but OpenCode proposes no retry: on a provider
+            // failure that would just kill the turn — fail over instead.
+            try {
+              await doFailover();
+            } catch (error) {
+              onFailure("model failover (no-retry proposal)", error);
+            }
           }
         } catch (error) {
           onFailure("retry policy", error);
@@ -899,6 +1446,80 @@ export default Plugin.define({
           }
         } catch (error) {
           onFailure("post-task gate subscription", error);
+        }
+      })();
+    }
+
+    // Second failover trigger: session.execution.failed. Pre-flight failures
+    // (e.g. provider.no-route "Model unavailable: ...") never reach the retry
+    // hook — verified live 2026-12-10 by capturing the event stream: exactly
+    // one execution.failed, no step events, no retry. The event carries no
+    // model, so resolve it from the message / current session model, skip
+    // when the retry-hook path already switched (per-session dedupe
+    // timestamp), then run the shared failover + auto-resume.
+    if (opt.modelFailover !== false && opt.modelRouting !== "off") {
+      const failoverController = new AbortController();
+      cleanups.push(() => failoverController.abort());
+      void (async () => {
+        try {
+          const {
+            classifyProviderFailure: classifyEventFailure,
+            extractExecutionFailure,
+            modelIDFromUnavailableMessage,
+            shouldEventFailover,
+          } = await import("./lib/failover.js");
+          for await (const event of ctx.event.subscribe({
+            types: ["session.execution.failed"],
+            signal: failoverController.signal,
+          })) {
+            try {
+              const failure = extractExecutionFailure(event);
+              if (!failure.sessionID) continue;
+              const verdict = classifyEventFailure(failure.error);
+              if (!verdict.providerFailure) {
+                if (verdict.reason === "unclassified") {
+                  await ledger
+                    .record({
+                      kind: "audit",
+                      audit: "unclassified-failure",
+                      sessionID: failure.sessionID,
+                      model: failure.modelID,
+                      errorType: failure.error?.type ?? null,
+                      status: failure.error?.status ?? null,
+                      message: String(failure.error?.message || "").slice(0, 300),
+                      attempt: 1,
+                      trigger: "execution-failed",
+                    })
+                    .catch(() => {});
+                }
+                continue;
+              }
+              const currentModelID = await sessionGetModelID(failure.sessionID);
+              const failedModelID =
+                failure.modelID ||
+                modelIDFromUnavailableMessage(failure.error?.message) ||
+                currentModelID;
+              if (!failedModelID) continue;
+              // Retry-hook path already switched away from the failed model.
+              if (currentModelID && currentModelID !== failedModelID) continue;
+              let lastFailoverAt = null;
+              try {
+                lastFailoverAt = await ctx.storage.get(`model-failover/last/${failure.sessionID}`);
+              } catch {}
+              if (!shouldEventFailover({ now: Date.now(), lastFailoverAt, failedModelID })) continue;
+              await failoverAndResume({
+                sessionID: failure.sessionID,
+                failedModelID,
+                verdict,
+                attempt: 1,
+                trigger: "execution-failed",
+              });
+            } catch (error) {
+              onFailure("execution-failed failover", error);
+            }
+          }
+        } catch (error) {
+          onFailure("execution-failed subscription", error);
         }
       })();
     }
@@ -1026,6 +1647,18 @@ export default Plugin.define({
       });
     }
 
+    // Feedback loop: record session outcomes in ledger
+    if (opt.modelRouting !== "off") {
+      await ctx.tool.hook("execute.after", async (event) => {
+        try {
+          const { recordOutcome } = await import("./lib/feedback.js");
+          await recordOutcome({ ctx, ledger, event });
+        } catch {
+          // non-fatal: feedback loop is for analysis, not critical
+        }
+      });
+    }
+
     if (opt.generatePolicy) {
       await ctx.session.hook("generate", async (event) => {
         try {
@@ -1046,6 +1679,224 @@ export default Plugin.define({
           { ...opt, agentAllowlist: routing.subagent },
           { decide, ledger, cache, first, onFailure },
         );
+      });
+    }
+
+    if (opt.modelRouting === "auto" && opt.modelRoutingSubagents) {
+      await ctx.tool.hook("execute.before", async (event) => {
+        if (event?.tool !== "subagent") return;
+        const input = event.input;
+        if (!input || typeof input !== "object" || Array.isArray(input)) return;
+        if (typeof input.model === "string" && input.model.trim()) return;
+        try {
+          const resolved = await modelRouter.resolveForSubagent({
+            sessionID: event.sessionID,
+          });
+          if (!resolved) return;
+          event.input = { ...input, model: resolved.modelID };
+          await modelRouter.note(resolved.modelID);
+          await ledger.record({
+            kind: "model-switch",
+            audit: "subagent-model",
+            sessionID: event.sessionID,
+            to: resolved.modelID,
+            archetype: resolved.archetype,
+            pick: resolved.pickKey,
+            switched: true,
+          });
+        } catch (error) {
+          onFailure("subagent model routing", error);
+        }
+      });
+    }
+
+    if (opt.agentRoutingMidTask) {
+      const minConf =
+        typeof opt.agentRoutingMidTaskMinConfidence === "number"
+          ? opt.agentRoutingMidTaskMinConfidence
+          : opt.agentRoutingMinConfidence;
+
+      await ctx.tool.hook("execute.before", async (event) => {
+        try {
+          if (!event?.sessionID || !event?.tool) return;
+
+          const stateKey = `agent-midtask/${event.sessionID}`;
+          const prior = (await ctx.storage.get(stateKey)) || { toolCount: 0 };
+
+          const decision = shouldReclassify(prior, event, {
+            triggerTools: Array.isArray(opt.agentRoutingMidTaskTriggerTools)
+              ? opt.agentRoutingMidTaskTriggerTools
+              : [],
+            every: opt.agentRoutingMidTaskEvery,
+          });
+
+          if (!decision.should) {
+            await ctx.storage.set(stateKey, decision.state);
+            return;
+          }
+
+          let riskRecord;
+          try {
+            riskRecord = await loadRisk(ctx, event.sessionID);
+          } catch {
+            riskRecord = null;
+          }
+          const taskType =
+            riskRecord && TASK_TYPES.includes(riskRecord.task)
+              ? riskRecord.task
+              : "other";
+
+          let currentAgent;
+          try {
+            const resp = await ctx.session.get({ sessionID: event.sessionID });
+            currentAgent =
+              resp && typeof resp === "object" && !Array.isArray(resp) && resp.data
+                ? resp.data.agent
+                : resp?.agent;
+          } catch {
+            currentAgent = undefined;
+          }
+
+          let inputSummary;
+          try {
+            inputSummary = JSON.stringify(event.input || {}).slice(0, 400);
+          } catch {
+            inputSummary = "<unserializable>";
+          }
+
+          const result = await decide(ctx, {
+            model: { providerID: "opencode", id: opt.modelID },
+            input: [
+              {
+                type: "text",
+                text: [
+                  `Task type: ${taskType}.`,
+                  `Current session agent: ${currentAgent || "(none)"}.`,
+                  `About to invoke tool '${event.tool}' with input: ${inputSummary}`,
+                  "Agent roles: build = implementation, edits and shell mutations; plan = design, risky/irreversible work, multi-step decisions; researcher, code-reviewer, security-auditor, qa-verifier and documentation-reviewer are READ-ONLY specialists for research, review, verification, security audit and documentation checks.",
+                  "Choose a read-only specialist when the next step needs no writes; choose build as soon as writes or shell mutations are needed; choose plan when the next step is deciding rather than doing.",
+                  "Choose 'keep' only if the current agent is still appropriate for both this step and the foreseeable next steps. Switching is autonomous: never keep an agent just to avoid a switch.",
+                ].join(" "),
+              },
+            ],
+            questions: [
+              {
+                name: "agent",
+                type: "choice",
+                choices: agentChoices,
+                instruction:
+                  "Which agent should handle the next step? Prefer a read-only specialist for read-only research/review/verification, build for edits, plan for design decisions.",
+              },
+            ],
+            timeoutMs: opt.timeoutMs,
+            ledger,
+            cache,
+            meta: { kind: "agent-reclassify", sessionID: event.sessionID },
+          });
+
+          const answer = first(result?.answers, "agent");
+          const verdict = applyMidTaskDecision(answer, currentAgent, agents, {
+            minConfidence: minConf,
+          });
+
+          if (verdict.action === "switch") {
+            await ctx.session.switchAgent({
+              sessionID: event.sessionID,
+              agent: verdict.agent,
+            });
+            await ledger.record({
+              kind: "agent-switch",
+              audit: "mid-task",
+              sessionID: event.sessionID,
+              from: currentAgent,
+              to: verdict.agent,
+              trigger: event.tool,
+              confidence: verdict.confidence,
+              switched: true,
+            });
+          } else if (verdict.action === "low-confidence") {
+            await ledger.record({
+              kind: "audit",
+              audit: "agent-reclassify-low-confidence",
+              sessionID: event.sessionID,
+              agent: verdict.agent,
+              current: currentAgent,
+              confidence: verdict.confidence,
+              threshold: verdict.threshold,
+            });
+          }
+
+          await ctx.storage.set(stateKey, decision.state);
+        } catch (error) {
+          onFailure("agent mid-task reclassify", error);
+        }
+      });
+    }
+
+    if (opt.loopGuard) {
+      await ctx.tool.hook("execute.before", async (event) => {
+        try {
+          if (!event?.sessionID || !event?.tool) return;
+          const { recordCall, detectLoop, fingerprint, loopWarning } = await import("./lib/loop-guard.js");
+          const stateKey = `loop-guard/${event.sessionID}`;
+          const history = (await ctx.storage.get(stateKey)) || [];
+          const fp = fingerprint(event.tool, event.input);
+          let text;
+          try {
+            text = JSON.stringify(event.input ?? "").slice(0, 600);
+          } catch {
+            text = "<unserializable>";
+          }
+          const next = recordCall(
+            history,
+            { tool: event.tool, fingerprint: fp, text },
+            { window: opt.loopGuardWindow },
+          );
+          const result = detectLoop(next, {
+            threshold: opt.loopGuardThreshold,
+            maxRetries: opt.loopGuardMaxRetries,
+            similarity: opt.loopGuardSimilarity,
+          });
+          await ctx.storage.set(stateKey, next);
+          if (result.looped) {
+            const warning = loopWarning(result);
+            if (warning) {
+              await ctx.session.instructions.entry.put({
+                sessionID: event.sessionID,
+                key: "loop-guard-warning",
+                value: warning,
+              });
+            }
+            await ledger.record({
+              kind: "audit",
+              audit: "tool-loop",
+              sessionID: event.sessionID,
+              loop: result.kind,
+              tool: result.tool,
+              count: result.count,
+            });
+          }
+        } catch (error) {
+          onFailure("loop guard", error);
+        }
+      });
+
+      await ctx.tool.hook("execute.after", async (event) => {
+        try {
+          if (!event?.sessionID || !event?.tool) return;
+          const { attachOutcome, fingerprint, outputHash } = await import("./lib/loop-guard.js");
+          const stateKey = `loop-guard/${event.sessionID}`;
+          const history = (await ctx.storage.get(stateKey)) || [];
+          const fp = fingerprint(event.tool, event.input);
+          const outcome = event.error ? "error" : "ok";
+          const hash = outputHash(event.output ?? event.error ?? "");
+          await ctx.storage.set(
+            stateKey,
+            attachOutcome(history, { fingerprint: fp, outcome, outputHash: hash }),
+          );
+        } catch (error) {
+          onFailure("loop guard outcome", error);
+        }
       });
     }
 
@@ -1158,6 +2009,94 @@ export default Plugin.define({
                 };
               } catch (error) {
                 return { content: `Agent switch unavailable: ${error?.message || error}` };
+              }
+            },
+          });
+        }
+
+        if (opt.modelRoutingSwitchTool && opt.modelRouting !== "off") {
+          editor.add({
+            name: "switch_model",
+            description:
+              "Switch this session's model to a model-picker recommendation or an explicit callable model. Takes effect from the next request.",
+            input: {
+              type: "object",
+              properties: {
+                archetype: {
+                  type: "string",
+                  enum: [...ARCHETYPE_IDS],
+                  description: "Job archetype to route by",
+                },
+                model: {
+                  type: "string",
+                  description: "Explicit provider/model-id (alternative to archetype)",
+                },
+                reason: { type: "string", description: "Why the switch is needed" },
+              },
+              additionalProperties: false,
+            },
+            options: { namespace: "decisions", codemode: true },
+            execute: async (input, context) => {
+              try {
+                let resolved;
+                if (typeof input?.model === "string" && input.model.trim()) {
+                  const fullId = input.model.trim();
+                  const live = await modelRouter.liveModels();
+                  if (!live.has(fullId)) {
+                    return { content: `Model '${fullId}' is not in the live catalogue.` };
+                  }
+                  const split = splitModelId(fullId);
+                  if (!split) {
+                    return { content: `'${fullId}' is not a provider/model-id.` };
+                  }
+                  resolved = {
+                    modelID: fullId,
+                    ...split,
+                    archetype: "manual",
+                    pickKey: "manual",
+                  };
+                } else if (typeof input?.archetype === "string" && input.archetype) {
+                  resolved = await modelRouter.resolve(input.archetype);
+                  if (!resolved) {
+                    return {
+                      content: `No callable model is available for archetype '${input.archetype}'.`,
+                    };
+                  }
+                } else {
+                  return { content: "Provide an archetype or an explicit model." };
+                }
+                await ctx.session.switchModel({
+                  sessionID: context.sessionID,
+                  model: { providerID: resolved.providerID, id: resolved.id },
+                });
+                await modelRouter.note(resolved.modelID);
+                const reason = typeof input.reason === "string" ? input.reason.slice(0, 500) : "";
+                await ledger.record({
+                  kind: "model-switch",
+                  audit: "tool",
+                  sessionID: context.sessionID,
+                  to: resolved.modelID,
+                  archetype: resolved.archetype,
+                  pick: resolved.pickKey,
+                  switched: true,
+                });
+                await ctx.session.instructions.entry.put({
+                  sessionID: context.sessionID,
+                  key: "opencode-decisions-model",
+                  value: [
+                    `<opencode-decisions-model>`,
+                    `Model switched to ${resolved.modelID} (${resolved.archetype}/${resolved.pickKey}). Effective from the next request.`,
+                    reason ? `Reason: ${reason}` : "",
+                    `</opencode-decisions-model>`,
+                  ]
+                    .filter(Boolean)
+                    .join("\n"),
+                });
+                return {
+                  content: `Model switched to ${resolved.modelID}; effective from the next request.`,
+                };
+              } catch (error) {
+                return { content: `Model switch unavailable: ${error?.message || error}` };
               }
             },
           });
